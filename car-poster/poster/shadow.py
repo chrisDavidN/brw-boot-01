@@ -101,112 +101,77 @@ def _blur(a, sigma, work_scale=1.0):
     return cv2.GaussianBlur(a, (0, 0), sigma)
 
 
+def _shift_down(a: np.ndarray, dy: int) -> np.ndarray:
+    if dy <= 0:
+        return a
+    out = np.zeros_like(a)
+    out[dy:] = a[:-dy]
+    return out
+
+
 def build_shadow(alpha: np.ndarray, unit: float = 1.0, params: dict | None = None,
                  debug: dict | None = None) -> np.ndarray:
     """Return shadow opacity (HxW float 0..1) for a car alpha placed on a canvas.
 
-    `unit` scales the pixel blur radii (1.0 = A3 at 300 dpi, the reference
-    size for the spec values).
+    Deliberately simple and smooth: every layer is the car's own silhouette,
+    nudged down and blurred, restricted to the lower part of the car by a
+    smooth weight. The result is a dark band right under every bottom edge
+    (tyres, bumper, sills - perspective included, because it follows the
+    real silhouette) with no hard edges anywhere.
+
+      1. contact   - small shift, tight blur, dark  -> car stands on the floor
+      2. occlusion - larger shift, medium blur      -> shade under the body
+      3. ambient   - broad soft pool, ~110% car width
+
+    `unit` scales the blur radii (1.0 = A3 at 300 dpi).
     """
     p = {
-        "contact_blur": 5, "contact_opacity": 0.95,
-        "underbody_blur": 12, "underbody_opacity": 0.92,
-        "occlusion_blur": 32, "occlusion_opacity": 0.7, "occlusion_height": 0.08,
+        "contact_blur": 12, "contact_opacity": 0.95,
+        "occlusion_blur": 50, "occlusion_opacity": 0.75,
         "ambient_blur": 125, "ambient_opacity": 0.26, "ambient_width": 1.10,
     }
     p.update(params or {})
     h, w = alpha.shape
-    gx, g = ground_function(alpha)
-    ys, xs = np.where(alpha > 0.5)
+    a = (alpha > 0.5).astype(np.float32)
+    ys, xs = np.where(a > 0)
     car_h = ys.max() - ys.min() + 1
     x0, x1 = xs.min(), xs.max()
     car_w = x1 - x0 + 1
     xc = (x0 + x1) / 2
     X = np.arange(w, dtype=np.float32)
+    Y = np.arange(h, dtype=np.float32)[:, None]
 
-    # 1. contact: tyre footprints = silhouette within a thin band above ground,
-    #    pressed flat onto the ground and pushed slightly in front of the tyre
-    #    so a crisp dark line shows where rubber meets floor.
-    band = car_h * 0.025
-    # Tyres stand on the true ground plane (the line through the contacts), not on
-    # the overhang ramps of gx - otherwise the band climbs up the tyre's side.
-    # Reference = the tyre's own underside (lowest car pixel per column), so the
-    # dark crescent hugs the rubber exactly where it meets the floor, whatever
-    # the perspective, instead of a projected copy that drifts off the tyre.
-    m05 = alpha > 0.5
-    has_c = m05.any(0)
-    low = np.where(has_c, h - 1 - m05[::-1].argmax(0), gx).astype(np.float32)
-    contact = _flatten(alpha, low, squash=0.30, offset=-band * 0.25, max_src=band)
-    near = np.zeros(w, np.float32)
-    for cx, _ in g["contacts"]:
-        near = np.maximum(near, np.exp(-((X - cx) / (car_w * 0.07)) ** 2))
-    # only columns whose underside actually reaches the ground (tyres), not
-    # bumpers or sills next to them
-    tyre_line = (g["slope"] * X + g["intercept"]).astype(np.float32)
-    on_ground = np.clip(1 - (tyre_line - low - band * 0.5) / band, 0, 1)
-    on_ground = cv2.GaussianBlur(on_ground[None], (0, 0), max(1, car_w * 0.004))[0]
-    contact *= (near * on_ground)[None, :]
-    spread = max(3, int(car_w * 0.025)) | 1  # a touch wider than the tread
-    contact = cv2.dilate(contact, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (spread, 3)))
-    contact = _blur(np.clip(contact * 1.5, 0, 1), p["contact_blur"] * unit)
-    contact = np.clip(contact * 1.6, 0, 1) * p["contact_opacity"]
+    # smooth lower edge of the car (per column, heavily smoothed -> no steps)
+    has = a.any(0)
+    low = np.where(has, h - 1 - a[::-1].argmax(0), 0).astype(np.float32)
+    if (~has).any():
+        idx = np.where(has)[0]
+        low = np.interp(X, idx, low[idx]).astype(np.float32)
+    low_s = cv2.GaussianBlur(low[None], (0, 0), max(2, car_w * 0.03))[0]
 
-    # 1b. underbody: the floor right under the car is in deep shade. Fill the gap
-    #     between each column's lowest car pixel and the ground, darkest against
-    #     the car, so bumper/sill/tyres visibly sit on a dark base (and small
-    #     cut-out imperfections along the bottom edge disappear into it).
-    prof = (alpha > 0.5)[::-1].argmax(0)
-    has = (alpha > 0.5).any(0)
-    bottom = np.where(has, h - 1 - prof, -1).astype(np.float32)
-    bottom = cv2.GaussianBlur(np.where(has, bottom, gx)[None], (0, 0), max(1, car_w * 0.004))[0]
-    depth = np.maximum(gx - bottom, 0) + car_h * 0.035  # gap height + a bit past the ground
-    yy = np.arange(h, dtype=np.float32)[:, None]
-    dd = (yy - (bottom[None, :] - car_h * 0.01)) / depth[None, :]
-    under = np.clip(1 - dd, 0, 1) ** 0.6 * (dd >= -0.05)
-    ends = np.clip(np.minimum(X - x0, x1 - X) / (car_w * 0.08), 0, 1)
-    # beyond the outer tyres the floor is more open/lit -> lighter underbody shade
-    # (measured from the outer edges of the tyres, not their tangent points)
-    cxs = [c[0] for c in g["contacts"]] or list(g["span"])
-    sa, sb = min(cxs) - car_w * 0.08, max(cxs) + car_w * 0.08
-    outside = np.clip(np.maximum(sa - X, X - sb) / (car_w * 0.10), 0, 1)
-    side = 1 - 0.12 * outside
-    # In a 3/4 view the ground behind the farthest tyre recedes (rises in the
-    # image); the floor under that overhang is hidden, so fade the shade out there
-    # instead of dropping a slab down to the near ground line.
-    far = np.ones(w, np.float32)
-    if len(g["contacts"]) >= 2 and abs(g["slope"]) > 0.05:
-        (lx, ly), (rx, ry) = g["contacts"][0], g["contacts"][-1]
-        fade = car_w * 0.05
-        if ry < ly:   # right tyre is farther away
-            far = np.clip(1 - (X - (rx + car_w * 0.02)) / fade, 0, 1)
-        else:
-            far = np.clip(1 - ((lx - car_w * 0.02) - X) / fade, 0, 1)
-    under = under * (has * ends * side * far)[None, :]
-    # anisotropic blur: per-column construction leaves vertical steps where the
-    # underside jumps (tyre edge -> bumper); smear those out horizontally
-    sy = max(1.0, p["underbody_blur"] * unit)
-    sx = max(sy, car_w * 0.012)
-    under = cv2.GaussianBlur(under.astype(np.float32), (0, 0), sigmaX=sx, sigmaY=sy) * p["underbody_opacity"]
-    contact = 1 - (1 - contact) * (1 - under)
+    def lower_part(height):
+        """1 at/below the car's lower edge, fading to 0 `height` px above it."""
+        return np.clip((Y - (low_s[None, :] - height)) / height, 0, 1)
 
-    # 2. occlusion: squashed silhouette centred on the ground, darker in the middle
-    hh = p["occlusion_height"]
-    occl = _flatten(alpha, gx, squash=hh, offset=-hh * car_h * 0.45)
-    centre = 0.45 + 0.55 * np.exp(-((X - xc) / (car_w * 0.38)) ** 2)
-    occl *= centre[None, :]
-    occl = _blur(occl, p["occlusion_blur"] * unit, 0.5 if unit > 0.6 else 1.0)
-    occl = np.clip(occl / max(occl.max(), 1e-6), 0, 1) * p["occlusion_opacity"]
+    # 1. contact
+    c = _shift_down(a, int(car_h * 0.012))
+    c = _blur(c, p["contact_blur"] * unit) * lower_part(car_h * 0.08)
+    contact = np.clip(c * 1.6, 0, 1) * p["contact_opacity"]
 
-    # 3. ambient: broad soft pool, ~110% of the car's width, following g(x)
+    # 2. occlusion
+    o = _shift_down(a, int(car_h * 0.03))
+    o = _blur(o, p["occlusion_blur"] * unit, 0.5 if unit > 0.6 else 1.0) * lower_part(car_h * 0.25)
+    occl = np.clip(o * 1.5, 0, 1) * p["occlusion_opacity"]
+
+    # 3. ambient: soft pool following the smoothed lower edge
     half = car_w * p["ambient_width"] / 2
     cols = np.clip(1 - np.abs(X - xc) / half, 0, 1) ** 0.5
-    yy = np.arange(h, dtype=np.float32)[:, None]
-    d = (yy - (gx[None, :] - car_h * 0.01)) / (car_h * 0.05)
+    d = (Y - (low_s[None, :] - car_h * 0.01)) / (car_h * 0.06)
     amb = np.exp(-d ** 2) * cols[None, :]
     amb = _blur(amb.astype(np.float32), p["ambient_blur"] * unit, 0.25 if unit > 0.3 else 1.0)
     amb = np.clip(amb / max(amb.max(), 1e-6), 0, 1) * p["ambient_opacity"]
 
     total = 1 - (1 - contact) * (1 - occl) * (1 - amb)
     if debug is not None:
-        debug.update(contact=contact, occlusion=occl, ambient=amb, ground=gx, info=g)
+        debug.update(contact=contact, occlusion=occl, ambient=amb, ground=low_s, info={})
     return total.astype(np.float32)
