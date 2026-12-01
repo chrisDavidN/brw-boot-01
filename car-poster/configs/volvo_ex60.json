@@ -1,0 +1,13 @@
+{
+  "brand": "VOLVO",
+  "model": "EX60",
+  "suffix": "P12",
+  "subtitle": "HEICO SPORTIV",
+  "accent_color": "auto",        // "auto" = dominant paint colour from the photo
+  "year": 2026,
+  "specs_left": [["Battery", "117 kWh"], ["Power", "680 HP"], ["Torque", "790 NM"], ["Weight", "2305 KG"]],
+  "specs_right": [["0-100 km/h", "3.9 S"], ["Top speed", "180 KM/H"]],
+  "flag": "SE",
+  "image": "input/volvo.jpg",
+  "size": "A3"                    // A4, A3, 50x70
+}

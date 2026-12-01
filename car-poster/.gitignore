@@ -1,0 +1,9 @@
+cache/
+models/
+output/
+fonts/
+__pycache__/
+*.pyc
+# eigen foto's niet in een publieke repo (auteursrecht)
+input/*
+!input/.gitkeep
