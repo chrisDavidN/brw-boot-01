@@ -128,11 +128,24 @@ def build_shadow(alpha: np.ndarray, unit: float = 1.0, params: dict | None = Non
     #    pressed flat onto the ground and pushed slightly in front of the tyre
     #    so a crisp dark line shows where rubber meets floor.
     band = car_h * 0.025
-    contact = _flatten(alpha, gx, squash=0.30, offset=-band * 0.35, max_src=band)
+    # Tyres stand on the true ground plane (the line through the contacts), not on
+    # the overhang ramps of gx - otherwise the band climbs up the tyre's side.
+    # Reference = the tyre's own underside (lowest car pixel per column), so the
+    # dark crescent hugs the rubber exactly where it meets the floor, whatever
+    # the perspective, instead of a projected copy that drifts off the tyre.
+    m05 = alpha > 0.5
+    has_c = m05.any(0)
+    low = np.where(has_c, h - 1 - m05[::-1].argmax(0), gx).astype(np.float32)
+    contact = _flatten(alpha, low, squash=0.30, offset=-band * 0.25, max_src=band)
     near = np.zeros(w, np.float32)
     for cx, _ in g["contacts"]:
         near = np.maximum(near, np.exp(-((X - cx) / (car_w * 0.07)) ** 2))
-    contact *= near[None, :]
+    # only columns whose underside actually reaches the ground (tyres), not
+    # bumpers or sills next to them
+    tyre_line = (g["slope"] * X + g["intercept"]).astype(np.float32)
+    on_ground = np.clip(1 - (tyre_line - low - band * 0.5) / band, 0, 1)
+    on_ground = cv2.GaussianBlur(on_ground[None], (0, 0), max(1, car_w * 0.004))[0]
+    contact *= (near * on_ground)[None, :]
     spread = max(3, int(car_w * 0.025)) | 1  # a touch wider than the tread
     contact = cv2.dilate(contact, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (spread, 3)))
     contact = _blur(np.clip(contact * 1.5, 0, 1), p["contact_blur"] * unit)
@@ -157,8 +170,23 @@ def build_shadow(alpha: np.ndarray, unit: float = 1.0, params: dict | None = Non
     sa, sb = min(cxs) - car_w * 0.08, max(cxs) + car_w * 0.08
     outside = np.clip(np.maximum(sa - X, X - sb) / (car_w * 0.10), 0, 1)
     side = 1 - 0.12 * outside
-    under = under * (has * ends * side)[None, :]
-    under = _blur(under.astype(np.float32), p["underbody_blur"] * unit) * p["underbody_opacity"]
+    # In a 3/4 view the ground behind the farthest tyre recedes (rises in the
+    # image); the floor under that overhang is hidden, so fade the shade out there
+    # instead of dropping a slab down to the near ground line.
+    far = np.ones(w, np.float32)
+    if len(g["contacts"]) >= 2 and abs(g["slope"]) > 0.05:
+        (lx, ly), (rx, ry) = g["contacts"][0], g["contacts"][-1]
+        fade = car_w * 0.05
+        if ry < ly:   # right tyre is farther away
+            far = np.clip(1 - (X - (rx + car_w * 0.02)) / fade, 0, 1)
+        else:
+            far = np.clip(1 - ((lx - car_w * 0.02) - X) / fade, 0, 1)
+    under = under * (has * ends * side * far)[None, :]
+    # anisotropic blur: per-column construction leaves vertical steps where the
+    # underside jumps (tyre edge -> bumper); smear those out horizontally
+    sy = max(1.0, p["underbody_blur"] * unit)
+    sx = max(sy, car_w * 0.012)
+    under = cv2.GaussianBlur(under.astype(np.float32), (0, 0), sigmaX=sx, sigmaY=sy) * p["underbody_opacity"]
     contact = 1 - (1 - contact) * (1 - under)
 
     # 2. occlusion: squashed silhouette centred on the ground, darker in the middle
