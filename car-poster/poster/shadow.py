@@ -109,9 +109,10 @@ def build_shadow(alpha: np.ndarray, unit: float = 1.0, params: dict | None = Non
     size for the spec values).
     """
     p = {
-        "contact_blur": 6, "contact_opacity": 0.9,
-        "occlusion_blur": 32, "occlusion_opacity": 0.55, "occlusion_height": 0.08,
-        "ambient_blur": 125, "ambient_opacity": 0.20, "ambient_width": 1.10,
+        "contact_blur": 5, "contact_opacity": 0.95,
+        "underbody_blur": 12, "underbody_opacity": 0.92,
+        "occlusion_blur": 32, "occlusion_opacity": 0.7, "occlusion_height": 0.08,
+        "ambient_blur": 125, "ambient_opacity": 0.26, "ambient_width": 1.10,
     }
     p.update(params or {})
     h, w = alpha.shape
@@ -127,15 +128,38 @@ def build_shadow(alpha: np.ndarray, unit: float = 1.0, params: dict | None = Non
     #    pressed flat onto the ground and pushed slightly in front of the tyre
     #    so a crisp dark line shows where rubber meets floor.
     band = car_h * 0.025
-    contact = _flatten(alpha, gx, squash=0.30, offset=-band * 0.45, max_src=band)
+    contact = _flatten(alpha, gx, squash=0.30, offset=-band * 0.35, max_src=band)
     near = np.zeros(w, np.float32)
     for cx, _ in g["contacts"]:
-        near = np.maximum(near, np.exp(-((X - cx) / (car_w * 0.06)) ** 2))
+        near = np.maximum(near, np.exp(-((X - cx) / (car_w * 0.07)) ** 2))
     contact *= near[None, :]
-    spread = max(3, int(car_w * 0.012)) | 1  # a touch wider than the tread
+    spread = max(3, int(car_w * 0.025)) | 1  # a touch wider than the tread
     contact = cv2.dilate(contact, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (spread, 3)))
     contact = _blur(np.clip(contact * 1.5, 0, 1), p["contact_blur"] * unit)
-    contact = np.clip(contact * 1.4, 0, 1) * p["contact_opacity"]
+    contact = np.clip(contact * 1.6, 0, 1) * p["contact_opacity"]
+
+    # 1b. underbody: the floor right under the car is in deep shade. Fill the gap
+    #     between each column's lowest car pixel and the ground, darkest against
+    #     the car, so bumper/sill/tyres visibly sit on a dark base (and small
+    #     cut-out imperfections along the bottom edge disappear into it).
+    prof = (alpha > 0.5)[::-1].argmax(0)
+    has = (alpha > 0.5).any(0)
+    bottom = np.where(has, h - 1 - prof, -1).astype(np.float32)
+    bottom = cv2.GaussianBlur(np.where(has, bottom, gx)[None], (0, 0), max(1, car_w * 0.004))[0]
+    depth = np.maximum(gx - bottom, 0) + car_h * 0.035  # gap height + a bit past the ground
+    yy = np.arange(h, dtype=np.float32)[:, None]
+    dd = (yy - (bottom[None, :] - car_h * 0.01)) / depth[None, :]
+    under = np.clip(1 - dd, 0, 1) ** 0.6 * (dd >= -0.05)
+    ends = np.clip(np.minimum(X - x0, x1 - X) / (car_w * 0.08), 0, 1)
+    # beyond the outer tyres the floor is more open/lit -> lighter underbody shade
+    # (measured from the outer edges of the tyres, not their tangent points)
+    cxs = [c[0] for c in g["contacts"]] or list(g["span"])
+    sa, sb = min(cxs) - car_w * 0.08, max(cxs) + car_w * 0.08
+    outside = np.clip(np.maximum(sa - X, X - sb) / (car_w * 0.10), 0, 1)
+    side = 1 - 0.12 * outside
+    under = under * (has * ends * side)[None, :]
+    under = _blur(under.astype(np.float32), p["underbody_blur"] * unit) * p["underbody_opacity"]
+    contact = 1 - (1 - contact) * (1 - under)
 
     # 2. occlusion: squashed silhouette centred on the ground, darker in the middle
     hh = p["occlusion_height"]
