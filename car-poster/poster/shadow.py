@@ -126,9 +126,9 @@ def build_shadow(alpha: np.ndarray, unit: float = 1.0, params: dict | None = Non
     `unit` scales the blur radii (1.0 = A3 at 300 dpi).
     """
     p = {
-        "contact_blur": 10, "contact_opacity": 0.9,
-        "occlusion_blur": 40, "occlusion_opacity": 0.45,
-        "ambient_blur": 125, "ambient_opacity": 0.18, "ambient_width": 1.05,
+        "contact_blur": 14, "contact_opacity": 0.65,
+        "occlusion_blur": 50, "occlusion_opacity": 0.32,
+        "ambient_blur": 125, "ambient_opacity": 0.14, "ambient_width": 1.05,
     }
     p.update(params or {})
     h, w = alpha.shape
@@ -160,14 +160,14 @@ def build_shadow(alpha: np.ndarray, unit: float = 1.0, params: dict | None = Non
         return (v * cols[None, :]).astype(np.float32)
 
     # 1. dark floor shadow right under the car
-    contact = _blur(floor_band(car_h * 0.03, car_w * 0.03), p["contact_blur"] * unit) * p["contact_opacity"]
+    contact = _blur(floor_band(car_h * 0.05, car_w * 0.03), p["contact_blur"] * unit) * p["contact_opacity"]
     # 2. softer, slightly deeper shade around it
-    occl = _blur(floor_band(car_h * 0.08, car_w * 0.0), p["occlusion_blur"] * unit,
+    occl = _blur(floor_band(car_h * 0.14, car_w * 0.0), p["occlusion_blur"] * unit,
                  0.5 if unit > 0.6 else 1.0) * p["occlusion_opacity"]
     # 3. ambient: broad very soft pool
     half = car_w * p["ambient_width"] / 2
     cols = np.clip(1 - np.abs(X - xc) / half, 0, 1) ** 0.5
-    d = (Y - (low_s[None, :] + car_h * 0.01)) / (car_h * 0.06)
+    d = (Y - (low_s[None, :] + car_h * 0.03)) / (car_h * 0.09)
     amb = np.exp(-d ** 2) * cols[None, :]
     amb = _blur(amb.astype(np.float32), p["ambient_blur"] * unit, 0.25 if unit > 0.3 else 1.0)
     amb = np.clip(amb / max(amb.max(), 1e-6), 0, 1) * p["ambient_opacity"]
