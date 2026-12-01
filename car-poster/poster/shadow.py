@@ -126,9 +126,9 @@ def build_shadow(alpha: np.ndarray, unit: float = 1.0, params: dict | None = Non
     `unit` scales the blur radii (1.0 = A3 at 300 dpi).
     """
     p = {
-        "contact_blur": 12, "contact_opacity": 0.95,
-        "occlusion_blur": 50, "occlusion_opacity": 0.75,
-        "ambient_blur": 125, "ambient_opacity": 0.26, "ambient_width": 1.10,
+        "contact_blur": 10, "contact_opacity": 0.9,
+        "occlusion_blur": 40, "occlusion_opacity": 0.45,
+        "ambient_blur": 125, "ambient_opacity": 0.18, "ambient_width": 1.05,
     }
     p.update(params or {})
     h, w = alpha.shape
@@ -141,32 +141,33 @@ def build_shadow(alpha: np.ndarray, unit: float = 1.0, params: dict | None = Non
     X = np.arange(w, dtype=np.float32)
     Y = np.arange(h, dtype=np.float32)[:, None]
 
-    # smooth lower edge of the car (per column, heavily smoothed -> no steps)
+    # smooth lower edge of the car = where the floor shadow starts
     has = a.any(0)
     low = np.where(has, h - 1 - a[::-1].argmax(0), 0).astype(np.float32)
-    if (~has).any():
-        idx = np.where(has)[0]
-        low = np.interp(X, idx, low[idx]).astype(np.float32)
+    idx = np.where(has)[0]
+    low = np.interp(X, idx, low[idx]).astype(np.float32)
     low_s = cv2.GaussianBlur(low[None], (0, 0), max(2, car_w * 0.03))[0]
 
-    def lower_part(height):
-        """1 at/below the car's lower edge, fading to 0 `height` px above it."""
-        return np.clip((Y - (low_s[None, :] - height)) / height, 0, 1)
+    def floor_band(depth, inset, above=0.15):
+        """Flat shadow on the floor: full strength up under the car, fading out
+        `depth` px below its lower edge; limited to the car's width (inset
+        from both ends) so nothing spills past the bumpers."""
+        d = (Y - low_s[None, :]) / depth
+        v = np.where(d <= 0, 1.0, np.exp(-d ** 2))
+        v *= np.clip((Y - (low_s[None, :] - car_h * above)) / (car_h * 0.05), 0, 1)
+        cols = np.clip(np.minimum(X - (x0 + inset), (x1 - inset) - X) / (car_w * 0.06), 0, 1)
+        cols = cols * cols * (3 - 2 * cols)
+        return (v * cols[None, :]).astype(np.float32)
 
-    # 1. contact
-    c = _shift_down(a, int(car_h * 0.012))
-    c = _blur(c, p["contact_blur"] * unit) * lower_part(car_h * 0.08)
-    contact = np.clip(c * 1.6, 0, 1) * p["contact_opacity"]
-
-    # 2. occlusion
-    o = _shift_down(a, int(car_h * 0.03))
-    o = _blur(o, p["occlusion_blur"] * unit, 0.5 if unit > 0.6 else 1.0) * lower_part(car_h * 0.25)
-    occl = np.clip(o * 1.5, 0, 1) * p["occlusion_opacity"]
-
-    # 3. ambient: soft pool following the smoothed lower edge
+    # 1. dark floor shadow right under the car
+    contact = _blur(floor_band(car_h * 0.03, car_w * 0.03), p["contact_blur"] * unit) * p["contact_opacity"]
+    # 2. softer, slightly deeper shade around it
+    occl = _blur(floor_band(car_h * 0.08, car_w * 0.0), p["occlusion_blur"] * unit,
+                 0.5 if unit > 0.6 else 1.0) * p["occlusion_opacity"]
+    # 3. ambient: broad very soft pool
     half = car_w * p["ambient_width"] / 2
     cols = np.clip(1 - np.abs(X - xc) / half, 0, 1) ** 0.5
-    d = (Y - (low_s[None, :] - car_h * 0.01)) / (car_h * 0.06)
+    d = (Y - (low_s[None, :] + car_h * 0.01)) / (car_h * 0.06)
     amb = np.exp(-d ** 2) * cols[None, :]
     amb = _blur(amb.astype(np.float32), p["ambient_blur"] * unit, 0.25 if unit > 0.3 else 1.0)
     amb = np.clip(amb / max(amb.max(), 1e-6), 0, 1) * p["ambient_opacity"]
